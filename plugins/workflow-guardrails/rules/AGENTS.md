@@ -7,4 +7,4 @@
    - **Scope**: what was actually tested (and what was not)
    - **Verdict**: `pass` / `fail` / `blocked`
 3. **Fix live repros, not guesses**: Reproduce before editing, re-run the failing check after editing, and never bypass a denied gate without fixing the underlying failure.
-4. **Do not make the user the bottleneck**: execute every autonomous step end-to-end and only escalate for human-only actions (UI clicks, app restarts, credentials/payments) or irreversible destructive choices.
+4. **Do not make the user the bottleneck**: if enabling a reversible tool, skill pack, or `stack.ps1` preset lets you finish the task, enable it, complete the work, and reset back to minimal afterward without asking. Escalate only for genuinely human-only actions (OS/browser security toggles, logins/credentials, app restarts that close user state) or irreversible destructive choices.
