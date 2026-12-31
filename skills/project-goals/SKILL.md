@@ -5,6 +5,8 @@ description: Define binary pass/fail done checks and required verification proof
 
 # Project Goals & Done Checks
 
+First check zero-code feasibility: if built-in tools (browser, existing CLI, or a thin skill) already achieve the real goal without writing code, use that path instead of scoping a build just because you can.
+
 Write binary pass/fail checks before editing code. Replace "looks good" with observable outcomes that fail when the change is wrong.
 
 ## Static Web & Portfolios (HTML/CSS/JS, GitHub Pages)

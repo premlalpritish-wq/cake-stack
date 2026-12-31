@@ -6,6 +6,7 @@ description: Durable engineering, aesthetic, and publishing judgment tailored to
 # Design Principles
 
 ## Stack & Dependency Bias
+- Prefer zero code over minimal code: if a built-in browser, existing CLI, or thin skill accomplishes the user's real goal directly, skip building custom API clients, OAuth flows, or scaffolding unless headless/bulk/scheduled execution is actually required.
 - Default to zero build step and zero runtime dependencies for static sites and browser workbenches (plain HTML/CSS/JS, WebCrypto, self-contained artifacts).
 - Add a dependency only when it eliminates substantial glue (e.g., LiteLLM for multi-provider routing) or protects correctness (e.g., Pydantic, pytest).
 - Keep critical styling and standalone demos resilient to cache drift and offline opening when deployment simplicity matters.
