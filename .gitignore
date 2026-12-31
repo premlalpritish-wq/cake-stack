@@ -1,0 +1,6 @@
+__pycache__/
+*.py[cod]
+*$py.class
+mcp_packs.local.json
+.DS_Store
+Thumbs.db

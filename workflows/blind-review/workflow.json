@@ -1,0 +1,40 @@
+{
+  "type": "object",
+  "properties": {
+    "goal": {
+      "type": "string",
+      "description": "Task objective to implement."
+    },
+    "done_check": {
+      "type": "string",
+      "description": "Binary verification check that proves the task is complete."
+    },
+    "constraints": {
+      "type": "string",
+      "default": "",
+      "description": "Optional scope limits, invariants, or forbidden changes."
+    },
+    "arena": {
+      "type": "boolean",
+      "default": false,
+      "description": "When true, runs two parallel builders in isolated branches and evaluates them with a blind judge."
+    },
+    "max_rounds": {
+      "type": "integer",
+      "default": 2,
+      "minimum": 1,
+      "maximum": 2,
+      "description": "Maximum blind review rounds in standard mode (hard-capped at 2)."
+    },
+    "in_place": {
+      "type": "boolean",
+      "default": false,
+      "description": "Standard mode only: run the builder in workspace='inherit' instead of an isolated branch."
+    }
+  },
+  "required": [
+    "goal",
+    "done_check"
+  ],
+  "additionalProperties": false
+}
