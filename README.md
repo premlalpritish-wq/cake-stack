@@ -11,7 +11,7 @@ cake-stack/
 ├── bootstrap.ps1                 # 1-command install into ~/.gemini/config (Windows)
 ├── stack.ps1                     # Toggle plugins, MCP packs, and per-repo skills on demand
 ├── mcp_packs.example.json        # Portable MCP pack template (no hardcoded paths)
-├── plugins/workflow-guardrails/  # PreToolUse (git push) + Stop hooks, 10-line AGENTS.md, 12 fault tests
+├── plugins/workflow-guardrails/  # PreToolUse (git push, gh pr create, gh repo fork, Docker Rust builds) + Stop hooks, check_repo_policy.py, 7-rule AGENTS.md, 22 fault tests
 ├── skills/
 │   ├── design-principles/        # Durable engineering, UI taste, and publishing invariants
 │   ├── project-goals/            # Binary pass/fail done checks & proof formats per stack

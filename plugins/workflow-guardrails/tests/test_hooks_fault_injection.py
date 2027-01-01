@@ -23,9 +23,12 @@ def _load_hook_command(event: str) -> str:
     raise ValueError(f"Unknown event: {event}")
 
 
-def _run_hook(event: str, payload: dict) -> tuple[int, dict, str]:
+def _run_hook(event: str, payload: dict, extra_env: dict[str, str] | None = None) -> tuple[int, dict, str]:
     cmd = _load_hook_command(event)
     shell_cmd = ["cmd", "/c", cmd] if os.name == "nt" else ["sh", "-c", cmd]
+    env = os.environ.copy()
+    if extra_env:
+        env.update(extra_env)
     proc = subprocess.run(
         shell_cmd,
         cwd=str(PLUGIN_ROOT),
@@ -33,6 +36,7 @@ def _run_hook(event: str, payload: dict) -> tuple[int, dict, str]:
         capture_output=True,
         text=True,
         encoding="utf-8",
+        env=env,
         timeout=15,
         check=False,
     )
@@ -329,6 +333,154 @@ class TestWorkflowGuardrailsHooks(unittest.TestCase):
             )
             self.assertEqual(code, 0, err)
             self.assertEqual(data.get("decision"), "allow")
+
+    def test_gh_pr_create_issues_only_contributing_denied(self) -> None:
+        with tempfile.TemporaryDirectory() as tmp:
+            repo = Path(tmp)
+            _init_repo(repo, pages_root=False)
+            (repo / "CONTRIBUTING.md").write_text(
+                "# Contributing\n\n## TL;DR\n\n**We accept issues, not pull requests.**\n",
+                encoding="utf-8",
+            )
+            code, data, err = _run_hook(
+                "PreToolUse",
+                _pre_push_payload('gh pr create --title "fix" --body "test"', str(repo)),
+                extra_env={"CAKE_OFFLINE_HOOKS": "1"},
+            )
+            self.assertEqual(code, 0, err)
+            self.assertEqual(data.get("decision"), "deny")
+            self.assertIn("pr_policy", data.get("reason", ""))
+
+    def test_gh_pr_create_pr_template_maintainers_only_denied(self) -> None:
+        with tempfile.TemporaryDirectory() as tmp:
+            repo = Path(tmp)
+            _init_repo(repo, pages_root=False)
+            tpl_dir = repo / ".github"
+            tpl_dir.mkdir(exist_ok=True)
+            (tpl_dir / "pull_request_template.md").write_text(
+                "> **Heads up:** this repository accepts **issues, not pull requests**, "
+                "from anyone but the repository maintainers.\n",
+                encoding="utf-8",
+            )
+            code, data, err = _run_hook(
+                "PreToolUse",
+                _pre_push_payload('gh pr create --title "fix" --body "test"', str(repo)),
+                extra_env={"CAKE_OFFLINE_HOOKS": "1"},
+            )
+            self.assertEqual(code, 0, err)
+            self.assertEqual(data.get("decision"), "deny")
+            self.assertIn("pull_request_template.md", data.get("reason", ""))
+
+    def test_gh_pr_create_ai_ban_denied(self) -> None:
+        with tempfile.TemporaryDirectory() as tmp:
+            repo = Path(tmp)
+            _init_repo(repo, pages_root=False)
+            (repo / "CONTRIBUTING.md").write_text(
+                "# Contributing\n\nWe do not accept AI-generated pull requests.\n",
+                encoding="utf-8",
+            )
+            code, data, err = _run_hook(
+                "PreToolUse",
+                _pre_push_payload('gh pr create --title "fix" --body "test"', str(repo)),
+                extra_env={"CAKE_OFFLINE_HOOKS": "1"},
+            )
+            self.assertEqual(code, 0, err)
+            self.assertEqual(data.get("decision"), "deny")
+            self.assertIn("AI/LLM-generated", data.get("reason", ""))
+
+    def test_gh_pr_create_friendly_repo_and_conditional_rules_allowed(self) -> None:
+        with tempfile.TemporaryDirectory() as tmp:
+            repo = Path(tmp)
+            _init_repo(repo, pages_root=False)
+            (repo / "CONTRIBUTING.md").write_text(
+                "# Contributing\n\nWe welcome pull requests of all kinds. "
+                "Do not submit pull requests without tests.\n",
+                encoding="utf-8",
+            )
+            tpl_dir = repo / ".github"
+            tpl_dir.mkdir(exist_ok=True)
+            (tpl_dir / "pull_request_template.md").write_text(
+                "<!-- AI agents may write this section. -->\n## Description\n",
+                encoding="utf-8",
+            )
+            code, data, err = _run_hook(
+                "PreToolUse",
+                _pre_push_payload('gh pr create --title "fix" --body "test"', str(repo)),
+                extra_env={"CAKE_OFFLINE_HOOKS": "1"},
+            )
+            self.assertEqual(code, 0, err)
+            self.assertEqual(data.get("decision"), "allow")
+
+    def test_gh_pr_create_disable_check_override_allowed(self) -> None:
+        with tempfile.TemporaryDirectory() as tmp:
+            repo = Path(tmp)
+            _init_repo(repo, pages_root=False)
+            (repo / "CONTRIBUTING.md").write_text(
+                "We accept issues, not pull requests.\n",
+                encoding="utf-8",
+            )
+            (repo / ".guardrails.json").write_text(
+                json.dumps({"disable_checks": ["pr_policy"]}),
+                encoding="utf-8",
+            )
+            code, data, err = _run_hook(
+                "PreToolUse",
+                _pre_push_payload('gh pr create --title "fix" --body "test"', str(repo)),
+                extra_env={"CAKE_OFFLINE_HOOKS": "1"},
+            )
+            self.assertEqual(code, 0, err)
+            self.assertEqual(data.get("decision"), "allow")
+
+    def test_gh_repo_fork_escape_hatch_allowed(self) -> None:
+        with tempfile.TemporaryDirectory() as tmp:
+            code, data, err = _run_hook(
+                "PreToolUse",
+                _pre_push_payload("CAKE_ALLOW_NON_PR_FORK=1 gh repo fork modelcontextprotocol/servers", tmp),
+                extra_env={"CAKE_OFFLINE_HOOKS": "1"},
+            )
+            self.assertEqual(code, 0, err)
+            self.assertEqual(data.get("decision"), "allow")
+
+    def test_check_repo_policy_cli_local_eligible_and_ineligible(self) -> None:
+        cli = PLUGIN_ROOT / "scripts" / "check_repo_policy.py"
+        with tempfile.TemporaryDirectory() as good_tmp, tempfile.TemporaryDirectory() as bad_tmp:
+            good_repo = Path(good_tmp)
+            bad_repo = Path(bad_tmp)
+            _init_repo(good_repo, pages_root=False)
+            (good_repo / "CONTRIBUTING.md").write_text(
+                "We welcome pull requests!\n",
+                encoding="utf-8",
+            )
+            _init_repo(bad_repo, pages_root=False)
+            (bad_repo / "CONTRIBUTING.md").write_text(
+                "**We accept issues, not pull requests.**\n",
+                encoding="utf-8",
+            )
+
+            good_proc = subprocess.run(
+                ["py", str(cli), str(good_repo), "--json"],
+                capture_output=True,
+                text=True,
+                encoding="utf-8",
+                timeout=10,
+                check=False,
+            )
+            self.assertEqual(good_proc.returncode, 0, good_proc.stderr or good_proc.stdout)
+            good_json = json.loads(good_proc.stdout)
+            self.assertEqual(good_json.get("verdict"), "eligible")
+
+            bad_proc = subprocess.run(
+                ["py", str(cli), str(bad_repo), "--json"],
+                capture_output=True,
+                text=True,
+                encoding="utf-8",
+                timeout=10,
+                check=False,
+            )
+            self.assertEqual(bad_proc.returncode, 2, bad_proc.stderr or bad_proc.stdout)
+            bad_json = json.loads(bad_proc.stdout)
+            self.assertEqual(bad_json.get("verdict"), "ineligible")
+            self.assertTrue(bad_json.get("findings"))
 
 
 if __name__ == "__main__":

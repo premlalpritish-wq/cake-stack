@@ -16,6 +16,7 @@ from __future__ import annotations
 
 import hashlib
 import json
+import os
 import py_compile
 import re
 import shutil
@@ -23,7 +24,9 @@ import subprocess
 import sys
 import tempfile
 import time
+import urllib.error
 import urllib.parse
+import urllib.request
 from dataclasses import dataclass
 from html.parser import HTMLParser
 from pathlib import Path
@@ -537,3 +540,367 @@ def run_stop_checks(repo_root: Path, dirty_files: list[str], budget_seconds: flo
         if "mirror_drift" not in disabled and time.monotonic() < deadline:
             findings.extend(check_mirror_drift(repo_root, config))
     return findings
+
+
+# ---------------------------------------------------------------------------
+# Repository PR / contribution policy preflight checks
+# ---------------------------------------------------------------------------
+
+POLICY_CANDIDATE_FILES = (
+    "CONTRIBUTING.md",
+    ".github/CONTRIBUTING.md",
+    "docs/CONTRIBUTING.md",
+    ".github/pull_request_template.md",
+    ".github/PULL_REQUEST_TEMPLATE.md",
+    "pull_request_template.md",
+    "PULL_REQUEST_TEMPLATE.md",
+    "README.md",
+)
+
+REMOTE_POLICY_FILES = (
+    "CONTRIBUTING.md",
+    ".github/CONTRIBUTING.md",
+    ".github/pull_request_template.md",
+    ".github/PULL_REQUEST_TEMPLATE.md",
+)
+
+PR_TEMPLATE_DIRS = (
+    ".github/PULL_REQUEST_TEMPLATE",
+    ".github/pull_request_template",
+)
+
+MAINTAINER_ASSOCIATIONS = {"OWNER", "MEMBER", "COLLABORATOR"}
+
+GITHUB_URL_RE = re.compile(
+    r"^(?:https?://github\.com/|git@github\.com:)([A-Za-z0-9_.-]+/[A-Za-z0-9_.-]+?)(?:\.git)?(?:/.*)?$",
+    re.IGNORECASE,
+)
+GITHUB_SLUG_RE = re.compile(r"^([A-Za-z0-9_.-]+/[A-Za-z0-9_.-]+?)(?:\.git)?$")
+
+PR_POLICY_PATTERNS: list[tuple[re.Pattern[str], str]] = [
+    (
+        re.compile(r"\baccept(?:s|ing)?\s+issues,?\s+not\s+(?:pull\s+requests|prs)\b", re.IGNORECASE),
+        "issues-only policy (accepts issues, not pull requests)",
+    ),
+    (
+        re.compile(
+            r"\b(?:do\s+not|don't|does\s+not|doesn't|not)\s+"
+            r"(?:accept(?:ing)?|open|submit)\s+"
+            r"(?:external\s+|outside\s+|unsolicited\s+)?(?:pull\s+requests|prs)\b"
+            r"(?!\s+(?:without|before|until|unless|against|directly\s+to|to\s+the\s+main|that\s+))",
+            re.IGNORECASE,
+        ),
+        "repository does not accept external/unsolicited pull requests",
+    ),
+    (
+        re.compile(r"\bno\s+(?:external|outside|unsolicited)\s+(?:pull\s+requests|prs)\b", re.IGNORECASE),
+        "no external/unsolicited pull requests",
+    ),
+    (
+        re.compile(
+            r"\b(?:pull\s+requests|prs)\b[^.\n]{0,80}\b"
+            r"(?:by\s+(?:the\s+)?(?:repository\s+)?maintainers?\s+only|"
+            r"from\s+(?:the\s+)?(?:repository\s+)?maintainers?\s+only|"
+            r"maintainers?\s+only|"
+            r"are\s+not\s+accepted|"
+            r"will\s+be\s+closed\s+automatically)\b",
+            re.IGNORECASE,
+        ),
+        "pull requests restricted to maintainers only or not accepted",
+    ),
+    (
+        re.compile(r"\bissues[\s-]only\s+policy\b", re.IGNORECASE),
+        "issues-only contribution policy",
+    ),
+    (
+        re.compile(
+            r"\b(?:no|not\s+accept(?:ing)?|do\s+not\s+(?:submit|open|send)|"
+            r"ban(?:ned|s)?|prohibit(?:ed|s)?|forbid(?:den|s)?|reject(?:s|ed|ing)?)\b"
+            r"[^.\n]{0,50}\b"
+            r"(?:ai[\s-](?:generated|assisted|written)|llm[\s-](?:generated|assisted|written)|"
+            r"automated\s+ai|agent[\s-](?:generated|authored|submitted)|vibe[\s-]coded)\s+"
+            r"(?:pull\s+requests|prs|code|patches|contributions)\b",
+            re.IGNORECASE,
+        ),
+        "AI/LLM-generated pull requests prohibited",
+    ),
+    (
+        re.compile(
+            r"\b(?:ai[\s-](?:generated|assisted|written)|llm[\s-](?:generated|assisted|written)|"
+            r"agent[\s-](?:generated|authored|submitted))\s+"
+            r"(?:pull\s+requests|prs|contributions)\b"
+            r"[^.\n]{0,60}\b"
+            r"(?:are\s+not\s+accepted|not\s+accepted|not\s+allowed|"
+            r"prohibited|forbidden|rejected|will\s+be\s+closed)\b",
+            re.IGNORECASE,
+        ),
+        "AI/LLM-generated pull requests prohibited",
+    ),
+]
+
+
+def normalize_policy_text(text: str) -> str:
+    """Strip basic Markdown emphasis markers and collapse whitespace for matching."""
+    cleaned = re.sub(r"[*_`]+", "", text)
+    cleaned = re.sub(r"[ \t\r\f\v]+", " ", cleaned)
+    return cleaned
+
+
+def scan_pr_policy_text(text: str, source: str) -> list[CheckResult]:
+    normalized = normalize_policy_text(text)
+    seen_labels: set[str] = set()
+    findings: list[CheckResult] = []
+    for pattern, label in PR_POLICY_PATTERNS:
+        if label in seen_labels:
+            continue
+        match = pattern.search(normalized)
+        if match:
+            seen_labels.add(label)
+            snippet = " ".join(match.group(0).split())
+            if len(snippet) > 120:
+                snippet = snippet[:117] + "..."
+            findings.append(
+                CheckResult(
+                    check="pr_policy",
+                    path=source,
+                    message=f"{label} (matched: '{snippet}')",
+                )
+            )
+    return findings
+
+
+def _collect_local_policy_files(repo_root: Path) -> list[Path]:
+    files: list[Path] = []
+    seen: set[Path] = set()
+    for rel in POLICY_CANDIDATE_FILES:
+        candidate = repo_root / rel
+        if candidate.is_file():
+            resolved = candidate.resolve()
+            if resolved not in seen:
+                seen.add(resolved)
+                files.append(candidate)
+    for rel_dir in PR_TEMPLATE_DIRS:
+        tpl_dir = repo_root / rel_dir
+        if tpl_dir.is_dir():
+            for child in sorted(tpl_dir.glob("*.md")):
+                if child.is_file():
+                    resolved = child.resolve()
+                    if resolved not in seen:
+                        seen.add(resolved)
+                        files.append(child)
+    return files
+
+
+def has_local_policy_files(repo_root: Path) -> bool:
+    return any(
+        p.name.lower() != "readme.md" for p in _collect_local_policy_files(repo_root)
+    )
+
+
+def check_pr_policy_local(repo_root: Path, config: dict | None = None) -> list[CheckResult]:
+    cfg = config if config is not None else load_config(repo_root)
+    disabled = {str(x).lower() for x in cfg.get("disable_checks", [])}
+    if "pr_policy" in disabled:
+        return []
+    findings: list[CheckResult] = []
+    for path in _collect_local_policy_files(repo_root):
+        try:
+            if path.stat().st_size > MAX_TEXT_BYTES:
+                continue
+            text = path.read_text(encoding="utf-8", errors="replace")
+        except OSError:
+            continue
+        rel = path.relative_to(repo_root).as_posix()
+        findings.extend(scan_pr_policy_text(text, rel))
+    return findings
+
+
+def parse_github_repo_slug(raw: str) -> str | None:
+    if not raw:
+        return None
+    s = raw.strip()
+    m = GITHUB_URL_RE.match(s)
+    if m:
+        return m.group(1)
+    m = GITHUB_SLUG_RE.match(s)
+    if m:
+        slug = m.group(1)
+        owner, _, name = slug.partition("/")
+        if owner in {".", ".."} or name in {".", ".."}:
+            return None
+        return slug
+    return None
+
+
+def _github_headers(*, accept: str = "application/vnd.github+json") -> dict[str, str]:
+    headers = {
+        "User-Agent": "cake-stack-guardrails",
+        "Accept": accept,
+    }
+    token = os.environ.get("GH_TOKEN") or os.environ.get("GITHUB_TOKEN")
+    if token:
+        headers["Authorization"] = f"Bearer {token}"
+    return headers
+
+
+def _http_get_text(url: str, *, headers: dict[str, str], deadline: float) -> tuple[int, str]:
+    remaining = deadline - time.monotonic()
+    if remaining <= 0.1:
+        raise TimeoutError("deadline exceeded")
+    req = urllib.request.Request(url, headers=headers)
+    try:
+        with urllib.request.urlopen(req, timeout=max(0.2, remaining)) as resp:
+            raw = resp.read(MAX_TEXT_BYTES)
+            return resp.status, raw.decode("utf-8", errors="replace")
+    except urllib.error.HTTPError as exc:
+        return exc.code, ""
+
+
+def check_github_repo_policy(
+    repo_slug: str,
+    *,
+    include_recent_prs: bool = False,
+    timeout: float = 4.0,
+) -> dict:
+    deadline = time.monotonic() + timeout
+    result: dict = {
+        "repo": repo_slug,
+        "verdict": "eligible",
+        "archived": False,
+        "disabled": False,
+        "findings": [],
+        "warnings": [],
+        "agents_md_present": False,
+        "recent_prs": None,
+        "checked_files": [],
+    }
+    api_headers = _github_headers(accept="application/vnd.github+json")
+    raw_headers = {"User-Agent": "cake-stack-guardrails"}
+
+    try:
+        status, body = _http_get_text(
+            f"https://api.github.com/repos/{repo_slug}",
+            headers=api_headers,
+            deadline=deadline,
+        )
+    except Exception as exc:
+        result["verdict"] = "error"
+        result["warnings"].append(f"GitHub API error: {exc}")
+        return result
+
+    if status != 200:
+        result["verdict"] = "error"
+        result["warnings"].append(f"GitHub API returned HTTP {status} for {repo_slug}")
+        return result
+
+    try:
+        repo_meta = json.loads(body)
+    except ValueError as exc:
+        result["verdict"] = "error"
+        result["warnings"].append(f"Invalid GitHub API JSON: {exc}")
+        return result
+
+    archived = bool(repo_meta.get("archived"))
+    disabled = bool(repo_meta.get("disabled"))
+    default_branch = str(repo_meta.get("default_branch") or "HEAD")
+    result["archived"] = archived
+    result["disabled"] = disabled
+
+    if archived:
+        result["findings"].append(f"[pr_policy] {repo_slug}: repository is archived (read-only)")
+    if disabled:
+        result["findings"].append(f"[pr_policy] {repo_slug}: repository is disabled")
+
+    for rel_path in REMOTE_POLICY_FILES:
+        if time.monotonic() >= deadline:
+            result["warnings"].append("deadline reached while fetching policy files")
+            break
+        raw_url = f"https://raw.githubusercontent.com/{repo_slug}/{urllib.parse.quote(default_branch, safe='')}/{rel_path}"
+        try:
+            f_status, f_text = _http_get_text(raw_url, headers=raw_headers, deadline=deadline)
+        except Exception:
+            continue
+        if f_status == 200 and f_text:
+            result["checked_files"].append(rel_path)
+            for item in scan_pr_policy_text(f_text, rel_path):
+                result["findings"].append(item.format())
+
+    if include_recent_prs and time.monotonic() < deadline:
+        try:
+            c_status, c_body = _http_get_text(
+                f"https://api.github.com/repos/{repo_slug}/contents",
+                headers=api_headers,
+                deadline=deadline,
+            )
+            if c_status == 200:
+                entries = json.loads(c_body)
+                if isinstance(entries, list):
+                    names = {
+                        str(e.get("name", "")).lower()
+                        for e in entries
+                        if isinstance(e, dict)
+                    }
+                    result["agents_md_present"] = bool(
+                        names & {"agents.md", "claude.md", ".claude"}
+                    )
+        except Exception:
+            pass
+
+    if include_recent_prs and time.monotonic() < deadline:
+        try:
+            p_status, p_body = _http_get_text(
+                f"https://api.github.com/repos/{repo_slug}/pulls?state=closed&per_page=20",
+                headers=api_headers,
+                deadline=deadline,
+            )
+            if p_status == 200:
+                prs = json.loads(p_body)
+                if isinstance(prs, list):
+                    merged_total = 0
+                    merged_external = 0
+                    closed_unmerged_external = 0
+                    for pr in prs:
+                        if not isinstance(pr, dict):
+                            continue
+                        assoc = str(pr.get("author_association") or "").upper()
+                        is_ext = assoc not in MAINTAINER_ASSOCIATIONS
+                        if pr.get("merged_at"):
+                            merged_total += 1
+                            if is_ext:
+                                merged_external += 1
+                        elif is_ext:
+                            closed_unmerged_external += 1
+                    result["recent_prs"] = {
+                        "sampled": len(prs),
+                        "merged_total": merged_total,
+                        "merged_external": merged_external,
+                        "closed_unmerged_external": closed_unmerged_external,
+                    }
+        except Exception as exc:
+            result["warnings"].append(f"Could not inspect recent PRs: {exc}")
+
+    if result["findings"]:
+        result["verdict"] = "ineligible"
+    elif (
+        result["recent_prs"] is not None
+        and result["recent_prs"]["merged_total"] >= 5
+        and result["recent_prs"]["merged_external"] == 0
+    ):
+        result["verdict"] = "needs_review"
+        result["warnings"].append(
+            f"0 of {result['recent_prs']['merged_total']} recent merged PRs are from external contributors"
+        )
+
+    if result["agents_md_present"] and (
+        result["verdict"] == "ineligible"
+        or (
+            result["recent_prs"] is not None
+            and result["recent_prs"]["merged_total"] >= 5
+            and result["recent_prs"]["merged_external"] == 0
+        )
+    ):
+        result["warnings"].append(
+            "AGENTS.md/CLAUDE.md/.claude present — do NOT treat internal agent instructions as external PR permission"
+        )
+
+    return result
