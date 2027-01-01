@@ -15,6 +15,44 @@ if str(SCRIPT_DIR) not in sys.path:
 from checks import resolve_git_root, run_pre_push_checks  # noqa: E402
 
 GIT_PUSH_RE = re.compile(r"\bgit\b.*\bpush\b", re.IGNORECASE)
+DOCKER_CMD_RE = re.compile(r"\bdocker(?:\.exe)?\s+(?:exec|run)\b", re.IGNORECASE)
+DOCKER_RUST_BUILD_RE = re.compile(r"\b(?:cargo\s+(?:build|rustc)|maturin\b|uv\s+sync\b)", re.IGNORECASE)
+NO_INSTALL_PKG_RE = re.compile(r"--no-install-package\b", re.IGNORECASE)
+CARGO_TARGET_LOCAL_RE = re.compile(
+    r"CARGO_TARGET_DIR=(?:['\"]?)(/(?:tmp|var/tmp|opt|root)/[^\s'\"`;]+)",
+    re.IGNORECASE,
+)
+CARGO_INCREMENTAL_ZERO_RE = re.compile(r"CARGO_INCREMENTAL=(?:['\"]?)0\b", re.IGNORECASE)
+VERBOSE_FLAG_RE = re.compile(r"(?:^|\s)(?:-v+|--verbose)(?=\s|$|['\"`;])")
+SQLX_OFFLINE_RE = re.compile(r"SQLX_OFFLINE=(?:['\"]?)true\b", re.IGNORECASE)
+
+
+def _check_docker_rust_build_hygiene(command_line: str) -> str | None:
+    if not DOCKER_CMD_RE.search(command_line):
+        return None
+    if not DOCKER_RUST_BUILD_RE.search(command_line):
+        return None
+    if re.search(r"\buv\s+sync\b", command_line, re.IGNORECASE) and NO_INSTALL_PKG_RE.search(command_line):
+        if not re.search(r"\b(?:cargo\s+(?:build|rustc)|maturin\b)", command_line, re.IGNORECASE):
+            return None
+
+    missing: list[str] = []
+    if not CARGO_TARGET_LOCAL_RE.search(command_line):
+        missing.append("CARGO_TARGET_DIR=/tmp/cargo-target (container-local storage, not bind mount)")
+    if not CARGO_INCREMENTAL_ZERO_RE.search(command_line):
+        missing.append("CARGO_INCREMENTAL=0")
+    if not VERBOSE_FLAG_RE.search(command_line):
+        missing.append("-v or --verbose")
+    if re.search(r"\buv\s+sync\b", command_line, re.IGNORECASE) and not SQLX_OFFLINE_RE.search(command_line):
+        missing.append("SQLX_OFFLINE=true")
+
+    if not missing:
+        return None
+    return (
+        "Docker Rust/native build blocked: prefer reusing a prebuilt CI artifact with "
+        "`uv sync --no-install-package <pkg>` + installing the wheel. "
+        f"If a source build is unavoidable, add: {', '.join(missing)}."
+    )
 GIT_C_ARG_RE = re.compile(
     r'\bgit(?:\.exe)?\b[^\r\n;&|]*?\s-C\s+(?:"([^"]+)"|\'([^\']+)\'|([^\s;&|]+))',
     re.IGNORECASE,
@@ -79,7 +117,16 @@ def main() -> int:
 
     args = tool_call.get("args") or {}
     command_line = args.get("CommandLine", "") if isinstance(args, dict) else ""
-    if not isinstance(command_line, str) or not GIT_PUSH_RE.search(command_line):
+    if not isinstance(command_line, str):
+        _emit({"decision": "allow"})
+        return 0
+
+    build_reason = _check_docker_rust_build_hygiene(command_line)
+    if build_reason is not None:
+        _emit({"decision": "deny", "reason": build_reason})
+        return 0
+
+    if not GIT_PUSH_RE.search(command_line):
         _emit({"decision": "allow"})
         return 0
 

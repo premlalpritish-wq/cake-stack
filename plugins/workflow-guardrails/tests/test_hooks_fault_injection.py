@@ -292,6 +292,44 @@ class TestWorkflowGuardrailsHooks(unittest.TestCase):
             self.assertEqual(data.get("decision"), "deny")
             self.assertIn("leak.pdf", data.get("reason", ""))
 
+    def test_docker_silent_rust_uv_sync_denied(self) -> None:
+        with tempfile.TemporaryDirectory() as tmp:
+            code, data, err = _run_hook(
+                "PreToolUse",
+                _pre_push_payload("docker exec dev bash -lc 'uv sync --frozen'", tmp),
+            )
+            self.assertEqual(code, 0, err)
+            self.assertEqual(data.get("decision"), "deny")
+            reason = data.get("reason", "")
+            self.assertIn("CARGO_TARGET_DIR", reason)
+            self.assertIn("CARGO_INCREMENTAL=0", reason)
+            self.assertIn("-v", reason)
+            self.assertIn("SQLX_OFFLINE=true", reason)
+
+    def test_docker_uv_sync_with_prebuilt_wheel_skip_allowed(self) -> None:
+        with tempfile.TemporaryDirectory() as tmp:
+            code, data, err = _run_hook(
+                "PreToolUse",
+                _pre_push_payload(
+                    "docker exec dev bash -lc 'uv sync --frozen --no-install-package litellm-runtime'",
+                    tmp,
+                ),
+            )
+            self.assertEqual(code, 0, err)
+            self.assertEqual(data.get("decision"), "allow")
+
+    def test_docker_rust_build_with_hygiene_flags_allowed(self) -> None:
+        with tempfile.TemporaryDirectory() as tmp:
+            code, data, err = _run_hook(
+                "PreToolUse",
+                _pre_push_payload(
+                    "docker exec dev bash -lc 'CARGO_TARGET_DIR=/tmp/cargo-target CARGO_INCREMENTAL=0 SQLX_OFFLINE=true uv sync -v --frozen'",
+                    tmp,
+                ),
+            )
+            self.assertEqual(code, 0, err)
+            self.assertEqual(data.get("decision"), "allow")
+
 
 if __name__ == "__main__":
     unittest.main(verbosity=2)
